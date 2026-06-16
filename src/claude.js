@@ -273,12 +273,13 @@ export async function generatePortfolioRebalance(env, portfolio, holdings) {
   return parseJsonLoose(raw);
 }
 
-export async function generateDailyNewsForHoldings(env, holdings, headlinesBySymbol) {
+export async function generateDailyNewsForHoldings(env, holdings, headlinesBySymbol, quotesBySymbol) {
   if (!holdings || !holdings.length) return null;
 
   // Two-call pipeline:
-  //   1. Sonnet aggregates the per-symbol news (summary + items[]) — fast +
-  //      relatively cheap, this is the bulk of the content.
+  //   1. Sonnet aggregates the per-symbol news (summary + items[] +
+  //      optional trade_setup driven by live quotes) — bulk of the
+  //      content, cost-sensitive.
   //   2. Opus reasons across all holdings + the items the first call
   //      produced to write the portfolio_view recommendation — the slow,
   //      expensive cross-holding analysis only runs on the structured
@@ -286,7 +287,7 @@ export async function generateDailyNewsForHoldings(env, holdings, headlinesBySym
   // If step 2 fails or times out we still return the step-1 result so the
   // user gets the per-symbol news even when the recommendation is missing.
 
-  const items = await generateNewsItems(env, holdings, headlinesBySymbol);
+  const items = await generateNewsItems(env, holdings, headlinesBySymbol, quotesBySymbol);
   if (!items) return null;
 
   let portfolioView = null;
@@ -303,7 +304,7 @@ export async function generateDailyNewsForHoldings(env, holdings, headlinesBySym
 // per-symbol news list. Cost-sensitive: this runs once per subscribed user
 // per day and the content here drives both the card body and the input to
 // the Opus recommendation step below.
-async function generateNewsItems(env, holdings, headlinesBySymbol) {
+async function generateNewsItems(env, holdings, headlinesBySymbol, quotesBySymbol) {
   const symbolList = holdings.map((h) => h.symbol).filter(Boolean).slice(0, 12).join(', ');
 
   const headlineLines = [];
@@ -321,12 +322,38 @@ async function generateNewsItems(env, holdings, headlinesBySymbol) {
     ? '\n\nหัวข้อข่าวจริงล่าสุด (จาก Yahoo Finance) ใช้เป็น "บริบท" — สรุปและตีความให้เข้ากับพอร์ต อย่าก๊อปวลีตรงๆ:\n' + headlineLines.join('\n')
     : '';
 
+  // Live quote anchors per symbol. Sonnet only outputs trade_setup for
+  // symbols that have a price line in this block — keeps the prompt
+  // honest (no hallucinated levels for symbols Stooq missed).
+  const quoteLines = [];
+  if (quotesBySymbol && typeof quotesBySymbol === 'object') {
+    for (const [sym, q] of Object.entries(quotesBySymbol)) {
+      if (!q || q.regular_market_price == null) continue;
+      const px = Number(q.regular_market_price);
+      const ccy = quoteCurrency(sym, q);
+      const dayPct = q.regular_market_change_pct != null ? Number(q.regular_market_change_pct).toFixed(1) : null;
+      const wkHi = q.fifty_two_week_high != null ? Number(q.fifty_two_week_high) : null;
+      const wkLo = q.fifty_two_week_low != null ? Number(q.fifty_two_week_low) : null;
+      const prev = q.regular_market_previous_close != null ? Number(q.regular_market_previous_close) : null;
+      const parts = [`[${sym}]`, `price=${px} ${ccy}`];
+      if (dayPct != null) parts.push(`day=${dayPct >= 0 ? '+' : ''}${dayPct}%`);
+      if (wkHi != null && wkLo != null) parts.push(`52w=${wkLo}–${wkHi}`);
+      if (prev != null) parts.push(`prev_close=${prev}`);
+      quoteLines.push(parts.join(' · '));
+    }
+  }
+  const quotesBlock = quoteLines.length
+    ? '\n\nราคาตลาด ณ ขณะนี้ (ใช้คำนวณ trade_setup):\n' + quoteLines.join('\n') +
+      '\n(สำหรับ symbol ที่ไม่มีบรรทัดด้านบน — ห้ามใส่ trade_setup)'
+    : '';
+
   const prompt = [
     {
       role: 'user',
       content:
         'หุ้น/ETF ที่ผู้ใช้ถือ: ' + symbolList +
-        headlinesBlock + '\n\n' +
+        headlinesBlock +
+        quotesBlock + '\n\n' +
         'ในฐานะ FinBot สรุปประเด็น ข่าว/ปัจจัยมหภาค/sector themes ที่อาจกระทบราคาในวันนี้ ' +
         '(รายตัว — เลือกที่เด่นที่สุด 3-5 ตัวเท่านั้น ไม่จำเป็นต้องครบทุก symbol)\n\n' +
         'ตอบเป็น JSON เท่านั้น ห้ามมีข้อความอื่น:\n' +
@@ -339,17 +366,38 @@ async function generateNewsItems(env, holdings, headlinesBySymbol) {
         '      "summary": "<1-2 ประโยคบอกบริบท>",\n' +
         '      "action": "Watch" | "Alert" | "Positive" | "Hold",\n' +
         '      "recommendation": "<สั้น เชิงพิจารณา ไม่ใช่คำสั่งซื้อขาย>",\n' +
-        '      "from_real_headline": <true ถ้าอ้างอิง Yahoo headline ด้านบน, false ถ้าเป็น sector/theme เอง>\n' +
+        '      "from_real_headline": <true ถ้าอ้างอิง Yahoo headline ด้านบน, false ถ้าเป็น sector/theme เอง>,\n' +
+        '      "trade_setup": {  // ใส่เฉพาะ symbol ที่มี "ราคาตลาด" ด้านบน — ห้ามมีถ้าไม่มี\n' +
+        '        "current_price": <number>,\n' +
+        '        "currency": "THB" | "USD" | "HKD",\n' +
+        '        "day_change_pct": <number>,\n' +
+        '        "watch_low": <number>,\n' +
+        '        "watch_high": <number>,\n' +
+        '        "trim_below": <number>,\n' +
+        '        "add_above": <number | null>,\n' +
+        '        "support": <number | null>,\n' +
+        '        "resistance": <number | null>,\n' +
+        '        "note": "<≤60 ตัวอักษรไทย หรือ null>"\n' +
+        '      }\n' +
         '    }\n' +
         '  ]\n' +
         '}\n\n' +
         'กฎ:\n' +
-        '- ภาษาไทย ยกเว้น action (Watch/Alert/Positive/Hold)\n' +
-        '- ห้ามให้คำสั่ง "ซื้อ/ขาย" — ใช้ "ติดตาม", "ทยอยลด", "ดูงบก่อน"\n' +
+        '- ภาษาไทย ยกเว้น action (Watch/Alert/Positive/Hold) และ currency (THB/USD/HKD)\n' +
+        '- ห้ามให้คำสั่ง "ซื้อ/ขาย" — ใช้ "ติดตาม", "ทยอยลด", "ดูงบก่อน", "สะสมแบบทยอย"\n' +
         '- ถ้ามี real headlines ด้านบน ให้ "from_real_headline": true และอิงเนื้อหา\n' +
         '- ถ้าไม่มี ให้ "from_real_headline": false และอิง sector/macro แทน\n' +
         '- 3-5 items, เลือกที่ "อาจส่งผลวันนี้" ที่สุด\n' +
-        '- ตอบสั้นกระชับ ไม่เกิน 1500 tokens\n' +
+        '- ตอบสั้นกระชับ ไม่เกิน 2400 tokens\n' +
+        '\n' +
+        'กฎ trade_setup (สำคัญ):\n' +
+        '- ใส่เฉพาะ symbol ที่ปรากฏใน "ราคาตลาด" ด้านบน — ห้าม null และห้ามเดาราคา\n' +
+        '- watch_low ≈ current × 0.97, watch_high ≈ current × 1.03 ปัดเลขกลม\n' +
+        '- trim_below ≈ ต่ำกว่า watch_low เล็กน้อย หรือ 52w_low + (52w_high − 52w_low) × 0.15 — เลือกค่าที่ใกล้แนวรับจริงที่สุด\n' +
+        '- add_above ≈ ใส่เฉพาะเมื่อมี catalyst บวกในข่าว/sector วันนี้ ถ้าไม่มี → null\n' +
+        '- support / resistance: ตัวเลขกลมๆ ใกล้ราคาปัจจุบัน ใส่ null ได้ถ้าไม่แน่ใจ\n' +
+        '- note: บอกบริบทสั้น เช่น "ใกล้แนวรับเดิม", "ใกล้ 52w high", "volatile" หรือ null\n' +
+        '- ภาษาในการ์ดที่ใช้ระดับราคานี้คือ "เฝ้าดู / ทยอยลดถ้าหลุด / สะสมถ้าทะลุ" — ห้ามเขียน "ขายที่ X" หรือ "ซื้อที่ X" ใน recommendation\n' +
         '\n' +
         'สไตล์ headline / summary / recommendation:\n' +
         '- headline: สั้นแบบหัวข่าวการเงิน ไม่เกิน 12-15 คำ — ขึ้นต้นด้วย symbol หรือ trigger\n' +
@@ -361,10 +409,22 @@ async function generateNewsItems(env, holdings, headlinesBySymbol) {
     },
   ];
   const raw = await askClaude(prompt, env, {
-    maxTokens: 2000,
+    maxTokens: 2600,
     model: modelBalanced(env),
   });
   return parseJsonLoose(raw);
+}
+
+// Best-effort currency tagging for the trade_setup output. The marketdata
+// adapters don't carry a `currency` field, but the routing already knows:
+// numeric / .HK symbols are HKD, .BK/.TH and bare-alpha SET symbols are
+// THB, the rest (Finnhub / Stooq US) are USD. Defaults to USD which
+// matches the most common US-broker case.
+function quoteCurrency(symbol, quote) {
+  const s = String(symbol || '').toUpperCase();
+  if (quote?.source === 'sina' || /^\d{1,5}$/.test(s) || /\.HK$/.test(s)) return 'HKD';
+  if (quote?.source === 'set' || /\.BK$/.test(s) || /\.TH$/.test(s)) return 'THB';
+  return 'USD';
 }
 
 // Opus pass — reads the Sonnet output + the holdings list and writes ONE

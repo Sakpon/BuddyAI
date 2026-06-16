@@ -1854,12 +1854,23 @@ async function sendDailyNews(env) {
         continue;
       }
 
-      const headlines = await fetchYahooNewsForHoldings(active.holdings).catch(() => ({}));
+      // Fetch headlines + live quotes in parallel — Yahoo for the news
+      // context, marketdata for the per-symbol price anchors Sonnet uses
+      // to derive each trade_setup. Both error-tolerant; empty results
+      // just degrade the prompt (no trade_setup attached when no quote).
+      const [headlines, quotes] = await Promise.all([
+        fetchYahooNewsForHoldings(active.holdings).catch(() => ({})),
+        fetchUnifiedQuotesForHoldings(env, active.holdings).catch(() => ({})),
+      ]);
       const realHeadlineCount = Object.values(headlines).reduce((n, arr) => n + (arr?.length || 0), 0);
+      const quoteCoverage = {
+        covered: Object.values(quotes).filter((q) => q && q.regular_market_price != null).length,
+        total: (active.holdings || []).length,
+      };
 
       let news;
       try {
-        news = await generateDailyNewsForHoldings(env, active.holdings, headlines);
+        news = await generateDailyNewsForHoldings(env, active.holdings, headlines, quotes);
       } catch (err) {
         console.error('news error', userId, err);
         await logEvent(env, userId, 'daily_news_failed', {
@@ -1888,6 +1899,7 @@ async function sendDailyNews(env) {
           portfolio_id: active.portfolio.id,
           summary: news.summary || null,
           real_headline_count: realHeadlineCount,
+          quote_coverage: quoteCoverage,
           portfolio_stance: news.portfolio_view?.stance || null,
           portfolio_headline: news.portfolio_view?.headline || null,
           items: (news.items || []).map((it) => ({
@@ -1895,6 +1907,7 @@ async function sendDailyNews(env) {
             action: it.action,
             headline: it.headline,
             from_real_headline: !!it.from_real_headline,
+            has_trade_setup: !!it.trade_setup,
           })),
         });
       } else {
